@@ -571,24 +571,63 @@ class AuthRepositoryImpl implements AuthRepository {
     }
   }
 
-  String _normalizeCode(String s) => s.replaceAll(RegExp(r'[\s\-_]+'), '').toLowerCase();
+  String _cleanCodeInput(String raw) {
+    const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+    const easternDigits = '۰۱۲۳۴۵۶۷۸۹';
+    var cleaned = raw.replaceAll(RegExp(r'[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]'), '').trim();
+    for (var i = 0; i < 10; i++) {
+      cleaned = cleaned.replaceAll(arabicDigits[i], '$i').replaceAll(easternDigits[i], '$i');
+    }
+    return cleaned;
+  }
+
+  String _normalizeCode(String s) => _cleanCodeInput(s).replaceAll(RegExp(r'[\s\-_]+'), '').toLowerCase();
+
+  Map<String, dynamic>? _findMatchingGrade(
+    List<dynamic> rows,
+    String cleanCode,
+    String normalizedInput,
+    String? normalizedToken,
+  ) {
+    final lowerInput = cleanCode.toLowerCase();
+    for (final item in rows) {
+      final g = Map<String, dynamic>.from(item as Map);
+      final gCode = g['code']?.toString() ?? '';
+      final gJoinCode = g['join_code']?.toString() ?? '';
+      final gInviteToken = g['invite_token']?.toString() ?? '';
+      final gName = g['name']?.toString() ?? '';
+      final gId = g['id']?.toString() ?? '';
+
+      if (lowerInput == gCode.toLowerCase() ||
+          lowerInput == gJoinCode.toLowerCase() ||
+          lowerInput == gName.toLowerCase() ||
+          cleanCode == gId ||
+          _normalizeCode(gCode) == normalizedInput ||
+          _normalizeCode(gJoinCode) == normalizedInput ||
+          (normalizedToken != null && _normalizeCode(gInviteToken) == normalizedToken) ||
+          _normalizeCode(gName) == normalizedInput) {
+        return g;
+      }
+    }
+    return null;
+  }
 
   @override
   Future<Map<String, dynamic>> joinGroupByCode(String code) async {
     final user = _client.auth.currentUser;
     if (user == null) throw const AppAuthException('المستخدم غير مسجل');
 
-    var cleanCode = code.trim();
+    var cleanCode = _cleanCodeInput(code);
     String? tokenParam;
     if (cleanCode.contains('join?') || cleanCode.contains('code=') || cleanCode.contains('token=')) {
       try {
         final uri = Uri.tryParse(cleanCode);
         if (uri != null) {
           if (uri.queryParameters.containsKey('code')) {
-            cleanCode = uri.queryParameters['code']!;
+            cleanCode = _cleanCodeInput(uri.queryParameters['code']!);
           }
           if (uri.queryParameters.containsKey('token')) {
-            tokenParam = uri.queryParameters['token'];
+            tokenParam = _cleanCodeInput(uri.queryParameters['token']!);
           }
         }
       } catch (_) {}
@@ -602,62 +641,46 @@ class AuthRepositoryImpl implements AuthRepository {
     final normalizedToken = tokenParam != null ? _normalizeCode(tokenParam) : null;
 
     try {
-      // 1. Fetch all grades to match
-      List<dynamic> gradesList = [];
-      try {
-        final res = await _client.from('grades').select('*');
-        gradesList = res as List<dynamic>;
-      } catch (_) {}
-
       Map<String, dynamic>? matchedGrade;
+      Object? gradesQueryError;
 
-      for (final item in gradesList) {
-        final g = Map<String, dynamic>.from(item as Map);
-        final gCode = g['code']?.toString() ?? '';
-        final gJoinCode = g['join_code']?.toString() ?? '';
-        final gInviteToken = g['invite_token']?.toString() ?? '';
-        final gName = g['name']?.toString() ?? '';
-        final gId = g['id']?.toString() ?? '';
-
-        if (cleanCode.toLowerCase() == gCode.toLowerCase() ||
-            cleanCode.toLowerCase() == gJoinCode.toLowerCase() ||
-            cleanCode.toLowerCase() == gName.toLowerCase() ||
-            cleanCode == gId ||
-            _normalizeCode(gCode) == normalizedInput ||
-            _normalizeCode(gJoinCode) == normalizedInput ||
-            (normalizedToken != null && _normalizeCode(gInviteToken) == normalizedToken) ||
-            _normalizeCode(gName) == normalizedInput) {
-          matchedGrade = g;
-          break;
+      // 1. Targeted server-side lookup by code first (works even past 1000 rows)
+      if (cleanCode.isNotEmpty) {
+        try {
+          final byCode = await _client.from('grades').select('*').ilike('code', cleanCode);
+          matchedGrade = _findMatchingGrade(byCode as List<dynamic>, cleanCode, normalizedInput, normalizedToken);
+        } catch (e) {
+          gradesQueryError ??= e;
         }
       }
 
-      // If not in grades, try groups table
+      // 2. Fallback to full grades scan for normalized codes (missing hyphens/spaces, join_code, invite_token, or name)
+      if (matchedGrade == null) {
+        try {
+          final res = await _client.from('grades').select('*');
+          matchedGrade = _findMatchingGrade(res as List<dynamic>, cleanCode, normalizedInput, normalizedToken);
+          gradesQueryError = null;
+        } catch (e) {
+          gradesQueryError ??= e;
+        }
+      }
+
+      // 3. Legacy fallback: try groups table only if it exists
       if (matchedGrade == null) {
         try {
           final res = await _client.from('groups').select('*');
-          for (final item in (res as List<dynamic>)) {
-            final g = Map<String, dynamic>.from(item as Map);
-            final gCode = g['code']?.toString() ?? '';
-            final gJoinCode = g['join_code']?.toString() ?? '';
-            final gName = g['name']?.toString() ?? '';
-            final gId = g['id']?.toString() ?? '';
-
-            if (cleanCode.toLowerCase() == gCode.toLowerCase() ||
-                cleanCode.toLowerCase() == gJoinCode.toLowerCase() ||
-                cleanCode.toLowerCase() == gName.toLowerCase() ||
-                cleanCode == gId ||
-                _normalizeCode(gCode) == normalizedInput ||
-                _normalizeCode(gJoinCode) == normalizedInput ||
-                _normalizeCode(gName) == normalizedInput) {
-              matchedGrade = g;
-              break;
-            }
-          }
+          matchedGrade = _findMatchingGrade(res as List<dynamic>, cleanCode, normalizedInput, normalizedToken);
         } catch (_) {}
       }
 
       if (matchedGrade == null) {
+        if (gradesQueryError != null) {
+          debugPrint('[joinGroupByCode] Grades query failed: $gradesQueryError');
+          return {
+            'success': false,
+            'message': 'تعذر التحقق من كود المجموعة بسبب مشكلة في الاتصال أو الصلاحيات. تأكد من الإنترنت وحاول مجدداً.',
+          };
+        }
         return {
           'success': false,
           'message': 'كود المجموعة ($cleanCode) غير موجود. يرجى التأكد من كود المجموعة من المعلم.',
